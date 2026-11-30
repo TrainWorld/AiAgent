@@ -44,6 +44,10 @@ static int   g_config_context_size = DEFAULT_CONTEXT_SIZE;
 static float g_config_temperature  = DEFAULT_SAMPLER_TEMP;
 static int   g_config_n_threads    = 0; // 0 = 自动计算
 
+// 当前模型的系统提示词：模型加载后由 Kotlin 层设置一次，换模型时随 unload 清空。
+// 每个 seq 都需要自己的 system prompt prefill，因此会话重放时要据此重建。
+static std::string g_system_prompt;
+
 static llama_model                      * g_model;
 static llama_context                    * g_context;
 static common_batch                       g_batch;
@@ -372,6 +376,30 @@ static void reset_short_term_states() {
     stop_generation_position = 0;
     cached_token_chars.clear();
     assistant_ss.str("");
+    assistant_ss.clear();
+}
+
+/**
+ * 结束一轮生成时把已产出的（可能不完整的）assistant 文本补进 chat_msgs。
+ *
+ * 模板历史与 KV 必须尽量同步：用户点“停止”或生成撞到长度/上下文上限时，
+ * 之前只有遇到 EOG 才会写入 assistant 消息，导致下一轮 Jinja 渲染的对话结构
+ * 与实际 KV 内容错位（表现为续聊答非所问）。
+ *
+ * @param include_empty EOG 正常结束时即便内容为空也补一条，保持 user/assistant 交替。
+ */
+static void finalize_assistant_message(bool include_empty = false) {
+    auto& seq = get_seq_state();
+    const std::string partial = assistant_ss.str();
+    const bool last_is_user = !seq.chat_msgs.empty() && seq.chat_msgs.back().role == ROLE_USER;
+    if (last_is_user && (!partial.empty() || include_empty)) {
+        chat_add_and_format(ROLE_ASSISTANT, partial);
+        LOGi("%s: finalized assistant message (%zu chars, seq_id %d)",
+             __func__, partial.size(), g_active_seq_id);
+    }
+    assistant_ss.str("");
+    assistant_ss.clear();
+    cached_token_chars.clear();
 }
 
 static int decode_tokens_in_batches(
@@ -426,6 +454,7 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_processSystemPrompt(
     const auto *system_prompt = env->GetStringUTFChars(jsystem_prompt, nullptr);
     LOGd("%s: System prompt received: \n%s", __func__, system_prompt);
     std::string formatted_system_prompt(system_prompt);
+    g_system_prompt.assign(system_prompt);   // 记住原文，供其它 seq / 会话重放时重建
 
     // Format system prompt if applicable
     const bool has_chat_template = common_chat_templates_was_explicit(g_chat_templates.get());
@@ -506,9 +535,12 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_processUserPrompt(
         return 2;
     }
 
-    // Update position
-    seq.current_position += user_prompt_size;
-    stop_generation_position = seq.current_position + user_prompt_size + n_predict;
+    // Update position with the tokens actually decoded (truncation may have shrunk the list)
+    const int decoded_prompt_tokens = (int) user_tokens.size();
+    seq.current_position += decoded_prompt_tokens;
+    // Predict budget is measured from the end of this turn's prompt; adding the prompt
+    // length here as well would silently extend generation by one prompt per turn.
+    stop_generation_position = seq.current_position + n_predict;
     return 0;
 }
 
@@ -562,6 +594,7 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_generateNextToken(
     // Stop if reaching the marked position
     if (seq.current_position >= stop_generation_position) {
         LOGw("%s: STOP: hitting stop position: %d", __func__, stop_generation_position);
+        finalize_assistant_message();
         return nullptr;
     }
 
@@ -574,6 +607,7 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_generateNextToken(
     g_batch.add(new_token_id, seq.current_position, g_active_seq_id, true);
     if (llama_process(g_context, LLAMA_PROCESS_TYPE_DECODE, g_batch.get()) != 0) {
         LOGe("%s: llama_decode() failed for generated token", __func__);
+        finalize_assistant_message();
         return nullptr;
     }
 
@@ -583,7 +617,7 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_generateNextToken(
     // Stop if next token is EOG
     if (llama_vocab_is_eog(llama_model_get_vocab(g_model), new_token_id)) {
         LOGd("id: %d,\tIS EOG!\nSTOP.", new_token_id);
-        chat_add_and_format(ROLE_ASSISTANT, assistant_ss.str());
+        finalize_assistant_message(/* include_empty = */ true);
         return nullptr;
     }
 
@@ -616,6 +650,9 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_unload(JNIEnv * /*unused*/, job
 
     // Reset short-term states
     reset_short_term_states();
+
+    // 系统提示词属于模型本身，换模型后必须重新设置
+    g_system_prompt.clear();
 
     // Free up resources
     common_sampler_free(g_sampler);
@@ -664,6 +701,108 @@ Java_com_arm_aichat_internal_InferenceEngineImpl_nativeResetSeqId(
     seq.system_prompt_position = 0;
     seq.current_position = 0;
     LOGi("%s: Reset seq_id %d", __func__, seqId);
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_arm_aichat_internal_InferenceEngineImpl_nativeReplayHistory(
+        JNIEnv *env, jobject, jint seqId, jobjectArray jroles, jobjectArray jcontents) {
+    if (!g_model || !g_context) {
+        LOGe("%s: model/context not ready, skip replay", __func__);
+        return;
+    }
+    // 防御性钳制 seq_id，越界会让 batch.add 触发 GGML_ABORT，与 nativeSwitchSeqId 一致
+    if (seqId < 0 || seqId >= N_MAX_SEQ) {
+        LOGe("%s: invalid seq_id %d (valid range [0, %d)); falling back to 0", __func__, seqId, N_MAX_SEQ);
+        seqId = 0;
+    }
+
+    const jsize nRoles = env->GetArrayLength(jroles);
+    const jsize nCont  = env->GetArrayLength(jcontents);
+    const jsize n      = std::min(nRoles, nCont);
+
+    // 先把字符串拷进本地 vector，避免长时间持有 JNI 字符指针
+    std::vector<std::string> roles(n), contents(n);
+    for (jsize i = 0; i < n; ++i) {
+        auto jr = (jstring) env->GetObjectArrayElement(jroles, i);
+        auto jc = (jstring) env->GetObjectArrayElement(jcontents, i);
+        const char *sr = env->GetStringUTFChars(jr, nullptr);
+        const char *sc = env->GetStringUTFChars(jc, nullptr);
+        roles[i]    = sr;
+        contents[i] = sc;
+        env->ReleaseStringUTFChars(jr, sr);
+        env->ReleaseStringUTFChars(jc, sc);
+        env->DeleteLocalRef(jr);
+        env->DeleteLocalRef(jc);
+    }
+
+    // 激活目标 seq 并清空其历史状态，准备重建
+    g_active_seq_id = seqId;
+    auto& seq = get_seq_state();
+    reset_long_term_states();   // 清 chat_msgs + position + 该 seq 的 KV Cache
+    reset_short_term_states();
+
+    const bool has_chat_template = common_chat_templates_was_explicit(g_chat_templates.get());
+    const llama_token eog = llama_vocab_eos(llama_model_get_vocab(g_model));
+    const int max_batch_size = g_config_context_size - OVERFLOW_HEADROOM;
+
+    // 先重建系统提示词：每个 seq 的 KV 是独立的，其它 seq 不能复用当前 seq 的 prefill。
+    if (!g_system_prompt.empty()) {
+        const std::string formatted_system =
+                has_chat_template ? chat_add_and_format(ROLE_SYSTEM, g_system_prompt) : g_system_prompt;
+        llama_tokens system_tokens =
+                common_tokenize(g_context, formatted_system, has_chat_template, has_chat_template);
+        if ((int) system_tokens.size() > max_batch_size) {
+            system_tokens.resize(max_batch_size);
+            LOGw("%s: system prompt too long, truncated to %d tokens", __func__, max_batch_size);
+        }
+        if (decode_tokens_in_batches(g_context, g_batch, system_tokens, seq.current_position, false)) {
+            LOGe("%s: llama_decode() failed while replaying system prompt", __func__);
+            return;
+        }
+        seq.system_prompt_position = seq.current_position = (int) system_tokens.size();
+    }
+
+    LOGi("%s: Replaying %d messages into seq_id %d", __func__, (int) n, seqId);
+    for (jsize i = 0; i < n; ++i) {
+        // 与正常轮次一致：经 chat_add_and_format 追加到 chat_msgs 并用 Jinja 渲染成文本片段
+        const std::string formatted = chat_add_and_format(roles[i], contents[i]);
+
+        // user 轮次像 processUserPrompt 那样带 BOS；assistant 轮次不带
+        const bool add_bos = (roles[i] == ROLE_USER) && has_chat_template;
+        llama_tokens tokens = common_tokenize(g_context, formatted, add_bos, has_chat_template);
+
+        // assistant 轮次补回生成结束时消耗掉的那个 eog token，还原真实 KV 序列
+        if (roles[i] == ROLE_ASSISTANT && eog != LLAMA_TOKEN_NULL) {
+            tokens.push_back(eog);
+        }
+
+        if ((int) tokens.size() > max_batch_size) {
+            const int skipped = (int) tokens.size() - max_batch_size;
+            tokens.resize(max_batch_size);
+            LOGw("%s: msg %d too long, skipped %d tokens", __func__, (int) i, skipped);
+        }
+
+        // 重放只需 prefill（compute_last_logit=false），不采样
+        if (decode_tokens_in_batches(g_context, g_batch, tokens, seq.current_position, false)) {
+            LOGe("%s: llama_decode() failed while replaying msg %d", __func__, (int) i);
+            return;
+        }
+        seq.current_position += (int) tokens.size();
+    }
+    LOGi("%s: Replay done. seq_id %d current_position=%d, chat_msgs=%zu",
+         __func__, seqId, seq.current_position, seq.chat_msgs.size());
+}
+
+/**
+ * 用户中途停止生成时由 Kotlin 层调用：把已经产出的半截 assistant 内容补进模板历史。
+ * 不改变 KV（KV 里已经有了这些 token），只保证 Jinja 侧结构不缺失。
+ */
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_arm_aichat_internal_InferenceEngineImpl_nativeFinalizeGeneration(JNIEnv *, jobject /*unused*/) {
+    if (!g_context) { return; }
+    finalize_assistant_message();
 }
 
 extern "C"

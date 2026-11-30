@@ -121,6 +121,13 @@ internal class InferenceEngineImpl private constructor(
     @FastNative
     private external fun nativeResetSeqId(seqId: Int)
 
+    @FastNative
+    private external fun nativeReplayHistory(seqId: Int, roles: Array<String>, contents: Array<String>)
+
+    /** 生成被中止时，把已产出的半截 assistant 内容补进 native 侧的模板历史 */
+    @FastNative
+    private external fun nativeFinalizeGeneration()
+
     private val _state =
         MutableStateFlow<InferenceEngine.State>(InferenceEngine.State.Uninitialized)
     override val state: StateFlow<InferenceEngine.State> = _state.asStateFlow()
@@ -266,13 +273,18 @@ internal class InferenceEngineImpl private constructor(
                 } ?: break
             }
             if (_cancelGeneration) {
-                Log.i(TAG, "生成已中止")
+                Log.i(TAG, "生成已中止，补全模板历史")
+                nativeFinalizeGeneration()
             } else {
                 Log.i(TAG, "生成完成，等待用户提示词...")
             }
             _state.value = InferenceEngine.State.ModelReady
         } catch (e: CancellationException) {
             Log.i(TAG, "生成流程已取消")
+            if (_state.value is InferenceEngine.State.Generating) {
+                // 协程被取消时不会有“循环自然结束”的机会，这里补一次，避免历史与 KV 脱节
+                nativeFinalizeGeneration()
+            }
             _state.value = InferenceEngine.State.ModelReady
             throw e
         } catch (e: Exception) {
@@ -324,7 +336,18 @@ internal class InferenceEngineImpl private constructor(
                     Unit
                 }
 
-                else -> throw IllegalStateException("Cannot unload model in ${state.javaClass.simpleName}")
+                is InferenceEngine.State.Uninitialized,
+                is InferenceEngine.State.Initialized -> {
+                    // 从未加载过模型（例如首次启动就退出）时无需卸载，直接返回。
+                    Log.i(TAG, "cleanUp: 当前为 ${state.javaClass.simpleName}，无需卸载")
+                    Unit
+                }
+
+                else -> {
+                    // 瞬态（加载/生成中等）由 destroy() 统一回收，这里不强行改状态。
+                    Log.w(TAG, "cleanUp: 当前为 ${state.javaClass.simpleName}，跳过卸载，交由 destroy 处理")
+                    Unit
+                }
             }
         }
     }
@@ -376,6 +399,18 @@ internal class InferenceEngineImpl private constructor(
         Log.d(TAG, "resetSeqId: $seqId")
         llamaScope.launch(llamaDispatcher) {
             nativeResetSeqId(seqId)
+        }
+    }
+
+    override suspend fun replayHistory(seqId: Int, roles: Array<String>, contents: Array<String>) {
+        // 允许空历史：此时 native 侧仍会重建系统提示词，保证新会话也受统一指令约束
+        if (roles.size != contents.size) {
+            Log.w(TAG, "replayHistory: roles/contents 长度不一致，跳过")
+            return
+        }
+        Log.d(TAG, "replayHistory: seqId=$seqId, ${roles.size} 条")
+        withContext(llamaDispatcher) {
+            nativeReplayHistory(seqId, roles, contents)
         }
     }
 }

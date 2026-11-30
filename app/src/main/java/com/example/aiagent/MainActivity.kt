@@ -8,6 +8,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
@@ -81,6 +82,7 @@ class MainActivity : ComponentActivity() {
         val mmMmprojUri by viewModel.mmMmprojUri.collectAsState()
         val isMmPreparing by viewModel.isMmPreparing.collectAsState()
         val mmLoadError by viewModel.mmLoadError.collectAsState()
+        val modelError by viewModel.modelError.collectAsState()
         val streamingAiContent by viewModel.streamingAiContent.collectAsState()
         val streamingAiIndex by viewModel.streamingAiIndex.collectAsState()
         val inferenceParams by viewModel.inferenceParams.collectAsState()
@@ -136,10 +138,26 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // 消息列表变化时自动滚动到底部
+        // 显示文本模型导入/加载错误，避免"点了没反应"
+        LaunchedEffect(modelError) {
+            modelError?.let { error ->
+                snackbarHostState.showSnackbar(error)
+                viewModel.clearModelError()
+            }
+        }
+
+        // 用户是否仍停留在列表底部：仅在这种情况下才跟随流式输出自动滚动
+        var stickToBottom by remember { mutableStateOf(true) }
+        LaunchedEffect(listState) {
+            snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+                if (!scrolling) stickToBottom = isListAtBottom(listState)
+            }
+        }
+
+        // 消息列表变化时自动滚动到底部（用户向上翻阅历史时不再强行拉回）
         LaunchedEffect(Unit) {
             snapshotFlow { displayMessages.size to displayMessages.lastOrNull()?.content }.collect { (size, _) ->
-                if (size > 0) {
+                if (size > 0 && stickToBottom) {
                     listState.scrollToItem(size)
                 }
             }
@@ -586,7 +604,15 @@ class MainActivity : ComponentActivity() {
     }
 
     // ─────────────────────── Helpers ───────────────────────
-    
+
+    /** 列表是否已滚到底部（末尾的 0 高度占位符可见即视为到底） */
+    private fun isListAtBottom(state: LazyListState): Boolean {
+        val info = state.layoutInfo
+        val last = info.visibleItemsInfo.lastOrNull() ?: return true
+        return last.index >= info.totalItemsCount - 1 &&
+            last.offset + last.size <= info.viewportEndOffset + 4
+    }
+
     /**
      * 综合文本引擎和多模态引擎状态，生成统一的状态标签。
      */

@@ -76,6 +76,14 @@ interface InferenceEngine {
     fun resetSeqId(seqId: Int)
 
     /**
+     * Replay a session's stored chat history into the KV Cache of [seqId].
+     * Activates [seqId], clears its prior state, then prefills each (role, content)
+     * pair in order so the model "remembers" the conversation after a cold start /
+     * model reload. Suspends until the replay (llama_decode) completes.
+     */
+    suspend fun replayHistory(seqId: Int, roles: Array<String>, contents: Array<String>)
+
+    /**
      * States of the inference engine
      */
     sealed class State {

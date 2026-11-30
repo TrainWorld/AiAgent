@@ -41,6 +41,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_N_THREADS = "n_threads"
         // KV Cache seq_id 上限，必须与 C++ 层 ai_chat.cpp 的 N_MAX_SEQ 保持一致
         private const val MAX_SEQ = 8
+
+        /** 模型加载后统一注入的系统提示词（每次加载都会重新设置） */
+        private const val DEFAULT_SYSTEM_PROMPT =
+            "你是一个运行在 Android 设备上的本地 AI 助手。请用简洁、准确、自然的中文回答；" +
+                "涉及代码时使用 Markdown 代码块；不确定时直接说明，不要编造。"
     }
 
     /** 推理参数配置 */
@@ -69,6 +74,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // 已在原生层（chat_msgs + KV Cache）建立上下文的会话集合。
+    // 冷启动 / 换模型后会被清空，某会话首次发消息时把磁盘历史重放进 KV Cache 再加入本集合。
+    private val sessionsWithNativeContext = mutableSetOf<String>()
+
+    /**
+     * 确保会话的原生上下文（KV Cache）已就绪。
+     * 若本进程内尚未为 [sessionId] 建立上下文，则把 [history]（本轮新消息追加之前的历史）
+     * 重放进该会话 seq 的 KV Cache，使模型“记得”冷启动/换模型前的对话。
+     */
+    private suspend fun ensureNativeContext(sessionId: String, history: List<Message>) {
+        if (sessionId in sessionsWithNativeContext) return
+        // 过滤掉空内容（如被中断的空 assistant 占位）
+        val valid = history.filter { it.content.isNotBlank() }
+        val roles = valid.map { if (it.isUser) "user" else "assistant" }.toTypedArray()
+        val contents = valid.map { it.content }.toTypedArray()
+        val seqId = getOrCreateSeqId(sessionId)
+        try {
+            // 即使历史为空也要重放一次：native 侧会在重放时重建系统提示词，
+            // 否则新会话的 seq 没有任何指令约束。
+            engine.replayHistory(seqId, roles, contents)
+            Log.i(TAG, "会话 $sessionId 已重放 ${valid.size} 条历史到 KV Cache")
+        } catch (e: Exception) {
+            Log.e(TAG, "历史重放失败，不标记上下文", e)
+            return // 不标记，下次发消息重试
+        }
+        sessionsWithNativeContext.add(sessionId)
+    }
+
     /**
      * 获取会话对应的 seq_id，分配范围严格限定在 [0, MAX_SEQ)。
      * 当活跃会话数超过 MAX_SEQ 时，回收最久未使用且非当前会话的槽位。
@@ -85,6 +118,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (victim != null) {
                 engine.removeSeqId(victim.value) // 释放其 KV Cache
                 sessionSeqMap.remove(victim.key)
+                sessionsWithNativeContext.remove(victim.key) // KV 已销毁，需重新重放
                 victim.value
             } else {
                 0 // 极端情况：全是当前会话，回退复用 0
@@ -163,6 +197,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val currentSessionId: StateFlow<String?> = _currentSessionId.asStateFlow()
 
     val engineState: StateFlow<InferenceEngine.State> = engine.state
+
+    /** 模型导入/加载失败的错误信息（Snackbar 展示），避免"点了没反应" */
+    private val _modelError = MutableStateFlow<String?>(null)
+    val modelError: StateFlow<String?> = _modelError.asStateFlow()
+
+    fun clearModelError() {
+        _modelError.value = null
+    }
 
     /** 引擎是否正在生成（含处理用户提示词阶段） */
     val isGenerating: StateFlow<Boolean> = engineState.map { state ->
@@ -261,6 +303,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 由 Activity 的 ActivityResultCallback 调用 */
     fun onModelPicked(uri: Uri) {
+        // 导入是重 IO，先中止正在进行的生成，避免用户等待期间仍在吐 token
+        engine.stopGeneration()
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val displayName = resolveFileName(uri) ?: "model_${System.currentTimeMillis()}"
@@ -269,11 +313,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 loadModelFile(target)
             } catch (e: Exception) {
                 Log.e(TAG, "导入模型失败", e)
+                _modelError.value = "导入模型失败：${e.message ?: "未知错误"}"
             }
         }
     }
 
     fun selectModel(model: ModelManager.ModelInfo) {
+        // 先停止生成：native 操作在同一线程串行，否则要等本轮 token 全部生成完才会切模型
+        engine.stopGeneration()
         modelManager.setCurrentModelName(model.displayName)
         viewModelScope.launch { loadModelFile(model.file) }
     }
@@ -339,11 +386,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteSession(id: String) {
         viewModelScope.launch(Dispatchers.Default) {
             // 释放该会话的 KV Cache
+            sessionsWithNativeContext.remove(id)
             sessionSeqMap.remove(id)?.let { seqId ->
                 engine.removeSeqId(seqId)
             }
 
+            // 先取回该会话消息，用于随后清理附件（删完文件就取不到了）
+            val messagesToClear = sessionManager.loadMessages(id)
+
             sessionManager.deleteSession(id)
+            messagesToClear.forEach { multimodalStorage.deleteAttachments(it.id) }
+
             val remaining = sessionManager.loadSessions()
             _sessions.value = remaining
 
@@ -361,6 +414,38 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     // ──────────────────── 消息 ────────────────────
 
+    /**
+     * 把某次生成的结果写回它自己所属的会话。
+     *
+     * 生成期间用户可能切换会话或删除消息，列表索引已失效，所以这里用“会话 + 消息 ID”做归属校验：
+     * 会话已切换时直接丢弃结果，绝不写入当前会话的内存列表，也不落盘。
+     */
+    private suspend fun applyAssistantResult(sessionId: String, messageId: String, content: String) {
+        if (_currentSessionId.value != sessionId) {
+            Log.w(TAG, "会话已切换，丢弃过期生成结果 (session=$sessionId, msg=$messageId)")
+            return
+        }
+        messagesMutex.withLock {
+            val cur = _messages.value.toMutableList()
+            val idx = cur.indexOfFirst { it.id == messageId }
+            if (idx < 0) {
+                Log.w(TAG, "生成结果对应的消息已不存在，丢弃 (msg=$messageId)")
+                return@withLock
+            }
+            cur[idx] = cur[idx].copy(content = content)
+            _messages.value = cur
+            sessionManager.saveMessages(sessionId, cur)
+        }
+    }
+
+    /** 仅当流式状态仍属于本会话时才清理，避免清掉别人的流式状态 */
+    private fun clearStreamingIfOwned(sessionId: String) {
+        if (_currentSessionId.value == sessionId) {
+            _streamingAiContent.value = ""
+            _streamingAiIndex.value = -1
+        }
+    }
+
     fun sendMessage() {
         val content = _inputText.value
         if (content.isBlank()) return
@@ -374,11 +459,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val sessionId = _currentSessionId.value ?: return
 
         viewModelScope.launch(Dispatchers.Default) {
+            val userMsg = Message(content, isUser = true)
+            val aiMsg = Message("", isUser = false)
+            val historyBeforeTurn: List<Message>
             messagesMutex.withLock {
                 val current = _messages.value
-                _messages.value = current + Message(content, true) + Message("", false)
+                historyBeforeTurn = current
+                _messages.value = current + userMsg + aiMsg
             }
-            val aiIndex = _messages.value.size - 1
+            val aiIndex = _messages.value.indexOfLast { it.id == aiMsg.id }
 
             // 启动流式状态
             _streamingAiIndex.value = aiIndex
@@ -395,6 +484,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             // 保存用户消息
             sessionManager.saveMessages(sessionId, _messages.value)
 
+            // 冷启动 / 换模型后首次发消息：先把磁盘历史重放进 KV Cache，再发本轮消息
+            try {
+                ensureNativeContext(sessionId, historyBeforeTurn)
+            } catch (e: Exception) {
+                Log.e(TAG, "重建原生上下文失败，将以空上下文继续", e)
+            }
+
             try {
                 engine.sendUserPrompt(content)
                     .collect { token ->
@@ -402,29 +498,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         _streamingAiContent.value += token
                     }
 
-                // 流式完成：合并到消息列表（保留原 ID，避免 LazyColumn key 变化）
+                // 流式完成：按消息 ID 写回（会话已切换则自动丢弃）
                 val finalContent = _streamingAiContent.value
-                messagesMutex.withLock {
-                    val cur = _messages.value.toMutableList()
-                    if (aiIndex < cur.size) {
-                        cur[aiIndex] = cur[aiIndex].copy(content = finalContent)
-                        _messages.value = cur
-                    }
-                }
-                sessionManager.saveMessages(sessionId, _messages.value)
+                applyAssistantResult(sessionId, aiMsg.id, finalContent)
             } catch (e: Exception) {
                 Log.e(TAG, "生成失败", e)
                 val errorContent = _streamingAiContent.value.ifEmpty { "[生成错误]" }
-                messagesMutex.withLock {
-                    val cur = _messages.value.toMutableList()
-                    if (aiIndex < cur.size) {
-                        cur[aiIndex] = cur[aiIndex].copy(content = errorContent)
-                        _messages.value = cur
-                    }
-                }
+                applyAssistantResult(sessionId, aiMsg.id, errorContent)
             } finally {
-                _streamingAiContent.value = ""
-                _streamingAiIndex.value = -1
+                clearStreamingIfOwned(sessionId)
             }
         }
     }
@@ -450,15 +532,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _streamingAiIndex.value = -1
 
         // 重置该会话的 KV Cache
+        sessionsWithNativeContext.remove(sessionId)
         sessionSeqMap[sessionId]?.let { seqId ->
             engine.resetSeqId(seqId)
         }
 
+        val clearedMessages = _messages.value
         viewModelScope.launch(Dispatchers.Default) {
             messagesMutex.withLock {
                 _messages.value = emptyList()
                 sessionManager.saveMessages(sessionId, emptyList())
             }
+            // 清空对话时同步清理全部附件，避免孤儿文件
+            clearedMessages.forEach { multimodalStorage.deleteAttachments(it.id) }
         }
     }
 
@@ -466,7 +552,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _inputText.value = text
     }
 
-    /** 删除指定消息并持久化 */
+    /** 删除指定消息并持久化（同时清理该消息的附件） */
     fun deleteMessage(messageId: String) {
         val sessionId = _currentSessionId.value ?: return
         viewModelScope.launch(Dispatchers.Default) {
@@ -476,6 +562,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 _messages.value = cur
                 sessionManager.saveMessages(sessionId, cur)
             }
+            // 附件元数据与图片文件不再有引用，一并删除，避免孤儿文件
+            multimodalStorage.deleteAttachments(messageId)
         }
     }
 
@@ -524,17 +612,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch(Dispatchers.Default) {
             // 始终添加用户消息和 AI 回复占位符
+            val userMsg = Message(content, isUser = true)
+            val aiMsg = Message("", isUser = false)
             messagesMutex.withLock {
                 val current = _messages.value
-                val userMsg = Message(content, true)
-                val aiMsg = Message("", false)
                 _messages.value = current + userMsg + aiMsg
             }
-            val aiIndex = _messages.value.size - 1
+            val aiIndex = _messages.value.indexOfLast { it.id == aiMsg.id }
 
             // 保存附件元数据
-            val userMsgId = _messages.value[aiIndex - 1].id
-            multimodalStorage.saveAttachments(userMsgId, attachments)
+            multimodalStorage.saveAttachments(userMsg.id, attachments)
 
             // 首条消息 → 自动生成标题
             val titleText = content.ifBlank { "[图片]" }
@@ -550,12 +637,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             // 如果引擎未就绪，显示错误并返回
             if (!engineReady) {
-                messagesMutex.withLock {
-                    _messages.value = _messages.value.toMutableList().also {
-                        it[aiIndex] = it[aiIndex].copy(content = "[多模态引擎未加载模型，请先在模型管理中加载多模态模型和 mmproj 文件]")
-                    }
-                }
-                sessionManager.saveMessages(sessionId, _messages.value)
+                applyAssistantResult(
+                    sessionId,
+                    aiMsg.id,
+                    "[多模态引擎未加载模型，请先在模型管理中加载多模态模型和 mmproj 文件]",
+                )
                 return@launch
             }
 
@@ -572,40 +658,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         _streamingAiContent.value += token
                     }
 
-                // 流式完成：合并到消息列表（保留原 ID）
+                // 流式完成：按消息 ID 写回（会话已切换则自动丢弃）
                 val finalContent = _streamingAiContent.value
-                messagesMutex.withLock {
-                    val cur = _messages.value.toMutableList()
-                    if (aiIndex < cur.size) {
-                        cur[aiIndex] = cur[aiIndex].copy(content = finalContent)
-                        _messages.value = cur
-                    }
-                }
-                sessionManager.saveMessages(sessionId, _messages.value)
+                applyAssistantResult(sessionId, aiMsg.id, finalContent)
             } catch (e: Exception) {
                 Log.e(TAG, "多模态生成失败", e)
                 val errorContent = _streamingAiContent.value.ifEmpty { "[生成错误: ${e.message}]" }
-                messagesMutex.withLock {
-                    val cur = _messages.value.toMutableList()
-                    if (aiIndex < cur.size) {
-                        cur[aiIndex] = cur[aiIndex].copy(content = errorContent)
-                        _messages.value = cur
-                    }
-                }
+                applyAssistantResult(sessionId, aiMsg.id, errorContent)
             } finally {
-                _streamingAiContent.value = ""
-                _streamingAiIndex.value = -1
-            }
-        }
-    }
-
-    fun loadMultimodalModel(modelPath: String, mmprojPath: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                multimodalEngine.loadModel(modelPath, mmprojPath)
-                Log.i(TAG, "多模态模型加载完成")
-            } catch (e: Exception) {
-                Log.e(TAG, "加载多模态模型失败", e)
+                clearStreamingIfOwned(sessionId)
             }
         }
     }
@@ -622,7 +683,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         Log.i(TAG, "已选择 mmproj: $uri")
     }
 
-    /** 加载已选择的多模态模型和 mmproj 文件 */
+    /**
+     * 加载已选择的多模态模型。
+     *
+     * 模型与 mmproj 都先经由 [ModelManager] 导入应用私有目录（同名同大小复用），
+     * 不再像旧实现那样每次把数 GB 文件复制进 24h 就会过期的缓存目录。
+     */
     fun loadSelectedMmModel() {
         val modelUri = _mmModelUri.value ?: return
         val mmprojUri = _mmMmprojUri.value ?: return
@@ -630,21 +696,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             _isMmResolving.value = true
             try {
-                // 将 URI 转换为文件路径（大文件拷贝到缓存可能耗时较长）
-                val modelPath = resolveFilePath(modelUri)
-                if (modelPath == null) {
-                    _mmLoadError.value = "无法解析模型文件路径，请尝试使用文件管理器选择"
+                val modelFile = importModelFile(modelUri, subDir = null)
+                if (modelFile == null) {
+                    _mmLoadError.value = "无法导入模型文件，请重新选择"
                     return@launch
                 }
-                val mmprojPath = resolveFilePath(mmprojUri)
-                if (mmprojPath == null) {
-                    _mmLoadError.value = "无法解析 mmproj 文件路径，请尝试使用文件管理器选择"
+                val mmprojFile = importModelFile(mmprojUri, subDir = "mmproj")
+                if (mmprojFile == null) {
+                    _mmLoadError.value = "无法导入 mmproj 文件，请重新选择"
                     return@launch
                 }
-                _isMmResolving.value = false
-
-                loadMultimodalModel(modelPath, mmprojPath)
-                Log.i(TAG, "多模态模型加载完成: $modelPath + $mmprojPath")
+                multimodalEngine.loadModel(modelFile.absolutePath, mmprojFile.absolutePath)
+                Log.i(TAG, "多模态模型加载完成: ${modelFile.absolutePath} + ${mmprojFile.absolutePath}")
             } catch (e: Exception) {
                 Log.e(TAG, "加载多模态模型失败", e)
                 _mmLoadError.value = "加载失败: ${e.message ?: "未知错误"}"
@@ -654,25 +717,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** 解析 URI 为文件路径 */
-    private suspend fun resolveFilePath(uri: Uri): String? = withContext(Dispatchers.IO) {
-        try {
-            // 尝试从 content resolver 获取文件路径
-            val cursor = getApplication<Application>().contentResolver.query(uri, null, null, null, null)
-            cursor?.use {
-                if (it.moveToFirst()) {
-                    val idx = it.getColumnIndex(android.provider.MediaStore.Files.FileColumns.DATA)
-                    if (idx >= 0) return@withContext it.getString(idx)
-                }
+    /** 把用户选择的 URI 导入 models/（可指定子目录），同名同大小已存在时直接复用 */
+    private suspend fun importModelFile(uri: Uri, subDir: String?): java.io.File? =
+        withContext(Dispatchers.IO) {
+            try {
+                val displayName = resolveFileName(uri) ?: "model_${System.currentTimeMillis()}.gguf"
+                val nameNoExt = displayName.removeSuffix(".gguf")
+                val targetName = if (subDir == null) nameNoExt else "$nameNoExt.mmproj"
+                modelManager.importModel(getApplication(), uri, targetName, subDir)
+            } catch (e: Exception) {
+                Log.e(TAG, "导入模型文件失败: $uri", e)
+                null
             }
-            // 如果无法获取路径，尝试缓存文件
-            val path = multimodalStorage.cacheFromUri(uri.toString())
-            path
-        } catch (e: Exception) {
-            Log.e(TAG, "解析文件路径失败: $uri", e)
-            null
         }
-    }
 
     fun stopMultimodalGeneration() {
         multimodalEngine.stopGeneration()
@@ -689,8 +746,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 engine.loadModel(file.absolutePath)
                 modelManager.setCurrentModelName(file.nameWithoutExtension)
+                // 模型（重）加载后原生 KV 全部失效，清空上下文标记并激活当前会话 seq
+                sessionsWithNativeContext.clear()
+                _currentSessionId.value?.let { sid -> engine.switchSeqId(getOrCreateSeqId(sid)) }
+                // 每次加载都注入统一的系统提示词；失败时降级为"无系统提示词"，不影响对话
+                try {
+                    engine.setSystemPrompt(DEFAULT_SYSTEM_PROMPT)
+                } catch (e: Exception) {
+                    Log.w(TAG, "设置系统提示词失败，将以无系统提示词继续", e)
+                }
+                _modelError.value = null
             } catch (e: Exception) {
                 Log.e(TAG, "加载模型失败: ${file.name}", e)
+                _modelError.value = "加载模型失败：${e.message ?: file.name}"
             }
         }
     }

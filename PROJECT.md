@@ -50,7 +50,7 @@ AIAgent/
 - **NDK 版本**：29.0.13113456
 - **ABI**：`arm64-v8a`、`x86_64`
 - **CMake**：3.31.6
-- **额外依赖**：CameraX 1.3.0（用于 Agent 工具中的相机能力）
+- **额外依赖**：CameraX 1.3.0（已在依赖中声明，供 agent 包的相机工具使用；该工具当前未接入主 UI）
 
 ---
 
@@ -81,6 +81,7 @@ AIAgent/
 **纯文本对话**：
 ```
 用户输入 → ChatViewModel.sendMessage()
+         → ensureNativeContext()：若该会话未建立原生上下文，先 replayHistory() 重放磁盘历史
          → InferenceEngine.sendUserPrompt() → Flow<String> (逐 token)
          → _streamingAiContent StateFlow 实时更新（不拷贝消息列表）
          → derivedStateOf 合并到消息列表用于 UI 显示
@@ -169,9 +170,9 @@ AIAgent/
 | `internal/InferenceEngineImpl.kt` | 引擎实现（JNI 桥接 + `setInferenceParams`） |
 | `multimodal/MultimodalEngine.kt` | 多模态引擎接口 + `setParams()` |
 | `multimodal/MultimodalEngineImpl.kt` | 多模态引擎实现（JNI 桥接 + `setMultimodalParams`） |
-| `agent/AgentEngine.kt` | Agent 引擎 |
-| `agent/Tool.kt` | Agent 工具接口 |
-| `agent/tools/*.kt` | 内置工具（日历、相机等） |
+| `agent/AgentEngine.kt` | Agent 引擎（代码中已实现，当前 UI 层未接入调用） |
+| `agent/Tool.kt` | Agent 工具接口（同上） |
+| `agent/tools/*.kt` | 内置工具：日历、相机等（同上） |
 | `gguf/*.kt` | GGUF 格式解析 |
 
 ### 4.7 C++ Native 层
@@ -326,7 +327,7 @@ filesDir/
 |--------|------|
 | `Dispatchers.Default` | ViewModel 业务逻辑（会话读写、消息处理） |
 | `Dispatchers.IO` | 文件 IO、模型加载（`withContext(Dispatchers.IO)`） |
-| `limitedParallelism(1)` | 引擎操作串行（cleanUp → loadModel 严格顺序） |
+| `limitedParallelism(1)` | 引擎操作串行（加载 / 卸载 / seq 切换严格顺序） |
 | 主线程 | Compose UI 渲染、StateFlow 收集 |
 
 ### 7.2 Mutex 保护
@@ -339,8 +340,8 @@ filesDir/
 ### 7.3 关键并发场景
 
 - **发送消息**：主线程添加消息 → Mutex 保护下更新 StateFlow → 协程 collect token → Mutex 保护下追加内容
-- **会话切换**：停止生成 → Mutex 内保存旧会话 → 加载新会话 → 重建 native 上下文
-- **AI 生成中切换会话**：`stopGeneration()` 立即终止 → 保存 → 切换 → `cleanUp()` + `loadModel()` 清空 KV cache
+- **会话切换**：停止生成 → Mutex 内保存旧会话 → 加载新会话 → 切换 `seq_id`（不卸载模型）
+- **AI 生成中切换会话**：`stopGeneration()` 立即终止 → 保存 → 切换 → `switchSeqId()` 切换到目标会话的 KV Cache 序列
 
 ---
 
@@ -372,11 +373,12 @@ Error → cleanUp() → Initialized
 | `Initialized` | 引擎就绪，未加载模型 | "引擎就绪，未加载模型" |
 | `LoadingModel` | 模型加载中 | "模型加载中…" + 转圈 |
 | `UnloadingModel` | 模型卸载中 | "卸载模型中…" + 转圈 |
-| `ModelReady` | 模型就绪，可接收输入 | "模型就绪：xxx" |
+| `ModelReady` | 模型就绪，可接收输入 | "文本模型就绪：{模型名}" |
 | `Generating` | AI 正在生成 | "生成中…" + 停止按钮 |
-| `ProcessingSystemPrompt` | 处理系统提示词 | 转圈 |
-| `ProcessingUserPrompt` | 处理用户提示词 | "生成中…" + 停止按钮 |
-| `Error` | 发生错误 | "错误：xxx" |
+| `ProcessingSystemPrompt` | 处理系统提示词 | `state.toString()`（UI 未单独映射） |
+| `ProcessingUserPrompt` | 处理用户提示词 | `state.toString()`（UI 未单独映射） |
+| `Benchmarking` | 基准测试中（引擎接口已定义，UI 层无入口） | — |
+| `Error` | 发生错误 | "错误：{异常类名}" |
 
 ---
 
@@ -415,9 +417,13 @@ LaunchedEffect(Unit) {
 
 ## 10. 关键设计决策
 
-### 10.1 会话切换时的上下文重建
+### 10.1 会话切换时的 KV Cache 隔离（seq_id 机制）
 
-切换会话时必须 `cleanUp()` + `loadModel()` 清空 native 侧 KV cache，否则 AI 会混淆不同会话的历史内容。
+每个会话通过 `sessionId -> seq_id` 映射绑定到独立的 llama.cpp 序列（上限 8 个，在 C++ 层 `N_MAX_SEQ` 与 Kotlin 层 `MAX_SEQ` 保持一致）。切换会话时调用 `switchSeqId()` 切换当前活跃序列，无需卸载/重载模型权重。超过上限时按 LRU 回收最久未使用且非当前的槽位。
+
+冷启动或换模型后 native 上下文丢失：某会话首次发消息前，`ensureNativeContext()` 会把磁盘历史通过 `replayHistory()` 重放进该 seq 的 KV Cache，使模型恢复上下文；重放期间不标记就绪，失败时下次发送会重试。
+
+多模态引擎无 seq 机制，会话切换时调用 `resetConversation()` 重置其对话历史。
 
 ### 10.2 会话标题自动生成
 
@@ -494,7 +500,7 @@ val isGenerating: StateFlow<Boolean> = engineState.map { state ->
 |------|----------|
 | 用户发消息后立即关闭 app | 第一次 save 已保存用户消息，AI 空占位在 load 时被过滤 |
 | AI 生成中途 app 被杀 | onCompletion 可能未执行，恢复到上次保存点 |
-| 切换模型时 UI 历史保留 | native KV cache 清空，新消息无旧上下文 |
+| 切换模型时 UI 历史保留 | native KV cache 清空；下次发消息前 `ensureNativeContext()` 自动把磁盘历史重放进新模型的 KV Cache |
 | 删除当前会话 | 自动切换到时间最近的另一个会话 |
 | 无会话时启动 | 自动创建空白“新对话”会话 |
 | 切换会话时引擎正在生成 | `stopGeneration()` 立即终止，安全调用 |

@@ -3,31 +3,39 @@ package com.example.aiagent.ui.components
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.sp
 
 /**
  * AI 回复消息气泡，支持基础 Markdown 渲染。
  *
  * 支持的 Markdown 语法：
- * - ```代码块```（等宽字体 + 背景色）
+ * - ```代码块```（等宽字体 + 背景色，语言标记不显示）
  * - `行内代码`
  * - **粗体**
  * - *斜体*
  * - # 标题（加大字号）
+ *
+ * 与早期实现不同，这里会**移除标记符号本身**（`**`、`` ` ``、`#`），
+ * 而不是只在原文上叠样式，因此用户看到的是渲染后的文本而不是源码。
+ * 列表、表格、链接等语法按原样保留。
  */
 @Composable
 fun AiMarkdownText(
     text: String,
     modifier: Modifier = Modifier,
 ) {
-    val annotated = remember_markdown(text)
+    // 缓存解析结果，仅在 text 变化（流式 token）时重新解析
+    val annotated = remember(text) { buildMarkdownAnnotatedString(text) }
     Text(
         text = annotated,
         modifier = modifier,
@@ -35,116 +43,145 @@ fun AiMarkdownText(
     )
 }
 
-/**
- * 缓存 Markdown 解析结果，仅在 text 变化时重新解析。
- */
-@Composable
-private fun remember_markdown(text: String): AnnotatedString {
-    return androidx.compose.runtime.remember(text) {
-        buildMarkdownAnnotatedString(text)
+// ──────────────────── Markdown 解析 ────────────────────
+
+private val CODE_BLOCK_BG = Color(0x22888888)
+private val INLINE_CODE_BG = Color(0x16888888)
+private val HEADER_REGEX = Regex("^(#{1,6})\\s+(.+?)\\s*#*\\s*$")
+
+private fun buildMarkdownAnnotatedString(text: String): AnnotatedString {
+    if (text.isEmpty()) return AnnotatedString(text)
+    return buildAnnotatedString {
+        // 用 ``` 把正文切成「普通文本 / 代码块」交替的片段；未闭合的围栏按代码块处理
+        text.split("```").forEachIndexed { index, segment ->
+            if (index % 2 == 1) {
+                // 代码块首行是语言标记（如 ```kotlin），不展示
+                val firstNewline = segment.indexOf('\n')
+                val code = if (firstNewline >= 0) segment.substring(firstNewline + 1) else segment
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.sp,
+                        background = CODE_BLOCK_BG,
+                    )
+                ) {
+                    append(code.trimEnd('\n'))
+                }
+            } else {
+                appendInlineSegments(segment)
+            }
+        }
     }
 }
 
-// ──────────────────── Markdown 解析 ────────────────────
-
-private val CODE_BLOCK_REGEX = Regex("```\\w*\\n?([\\s\\S]*?)```")
-private val INLINE_CODE_REGEX = Regex("`([^`\\n]+)`")
-private val BOLD_REGEX = Regex("\\*\\*(.+?)\\*\\*")
-private val ITALIC_REGEX = Regex("(?<!\\*)\\*(?!\\*)(.+?)(?<!\\*)\\*(?!\\*)")
-private val HEADER_REGEX = Regex("^(#{1,6})\\s+(.+)$")
-
-private fun buildMarkdownAnnotatedString(text: String): AnnotatedString {
-    if (!text.contains('`') && !text.contains('*') && !text.contains('#')) {
-        return AnnotatedString(text)
+/** 逐行处理普通文本片段（标题按行识别，行内样式逐行解析） */
+private fun AnnotatedString.Builder.appendInlineSegments(text: String) {
+    var start = 0
+    while (start <= text.length) {
+        val newline = text.indexOf('\n', start)
+        val end = if (newline >= 0) newline else text.length
+        appendInlineLine(text.substring(start, end))
+        if (newline < 0) break
+        append('\n')
+        start = newline + 1
     }
+}
 
-    return buildAnnotatedString {
-        // Pass 0: Append full text
-        append(text)
-
-        // Pass 1: Code blocks (monospace + background)
-        val codeRanges = mutableListOf<IntRange>()
-        CODE_BLOCK_REGEX.findAll(text).forEach { match ->
-            val range = match.range
-            codeRanges.add(range)
-            addStyle(
-                SpanStyle(
-                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                    fontSize = 13.sp,
-                    background = Color(0x22888888),
-                ),
-                range.first,
-                range.last + 1,
-            )
+private fun AnnotatedString.Builder.appendInlineLine(line: String) {
+    val header = HEADER_REGEX.matchEntire(line.trim())
+    if (header != null) {
+        val level = header.groupValues[1].length
+        val content = header.groupValues[2]
+        val fontSize = when (level) {
+            1 -> 22.sp
+            2 -> 20.sp
+            3 -> 18.sp
+            else -> 16.sp
         }
-
-        // Pass 2: Inline code (monospace, skip if inside code block)
-        INLINE_CODE_REGEX.findAll(text).forEach { match ->
-            val range = match.range
-            if (codeRanges.none { it.contains(range.first) }) {
-                addStyle(
-                    SpanStyle(
-                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                        fontSize = 13.sp,
-                        background = Color(0x16888888),
-                    ),
-                    range.first,
-                    range.last + 1,
-                )
-            }
+        withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = fontSize)) {
+            append(content)
         }
+        return
+    }
+    appendInlineText(line)
+}
 
-        // Pass 3: Bold (**text**)
-        BOLD_REGEX.findAll(text).forEach { match ->
-            val contentStart = match.range.first + 2
-            val contentEnd = match.range.last - 1
-            if (contentStart <= contentEnd) {
-                addStyle(
-                    SpanStyle(fontWeight = FontWeight.Bold),
-                    contentStart,
-                    contentEnd + 1,
-                )
-            }
+/** 解析一行里的行内代码、粗体、斜体，并按顺序拼接去掉标记后的文本 */
+private fun AnnotatedString.Builder.appendInlineText(line: String) {
+    var i = 0
+    while (i < line.length) {
+        val codePos = line.indexOf('`', i)
+        val boldPos = line.indexOf("**", i)
+        val italicPos = indexOfItalicMarker(line, i)
+
+        val next = listOf(codePos, boldPos, italicPos)
+            .filter { it >= 0 }
+            .minOrNull() ?: -1
+        if (next < 0) {
+            append(line.substring(i))
+            return
         }
+        if (next > i) append(line.substring(i, next))
 
-        // Pass 4: Italic (*text*) — avoid matching inside ** **
-        ITALIC_REGEX.findAll(text).forEach { match ->
-            val range = match.range
-            // Skip if this overlaps with any bold range
-            val overlapsBold = BOLD_REGEX.findAll(text).any { boldMatch ->
-                range.first >= boldMatch.range.first && range.last <= boldMatch.range.last
-            }
-            if (!overlapsBold) {
-                val contentStart = match.range.first + 1
-                val contentEnd = match.range.last - 1
-                if (contentStart <= contentEnd) {
-                    addStyle(
-                        SpanStyle(fontStyle = FontStyle.Italic),
-                        contentStart,
-                        contentEnd + 1,
-                    )
-                }
-            }
-        }
-
-        // Pass 5: Headers (# text) — larger font, bold
-        text.lines().forEach { line ->
-            val headerMatch = HEADER_REGEX.matchEntire(line.trim())
-            if (headerMatch != null) {
-                val level = headerMatch.groupValues[1].length
-                val lineStart = text.indexOf(line)
-                if (lineStart >= 0) {
-                    val fontSize = when (level) {
-                        1 -> 22.sp; 2 -> 20.sp; 3 -> 18.sp
-                        else -> 16.sp
+        when (next) {
+            codePos -> {
+                val close = line.indexOf('`', next + 1)
+                if (close > next) {
+                    withStyle(
+                        SpanStyle(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            background = INLINE_CODE_BG,
+                        )
+                    ) {
+                        append(line.substring(next + 1, close))
                     }
-                    addStyle(
-                        SpanStyle(fontWeight = FontWeight.Bold, fontSize = fontSize),
-                        lineStart,
-                        lineStart + line.length,
-                    )
+                    i = close + 1
+                } else {
+                    append(line.substring(next))
+                    return
+                }
+            }
+
+            boldPos -> {
+                val close = line.indexOf("**", next + 2)
+                if (close >= next + 2) {
+                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                        append(line.substring(next + 2, close))
+                    }
+                    i = close + 2
+                } else {
+                    append(line.substring(next))
+                    return
+                }
+            }
+
+            else -> {
+                val close = indexOfItalicMarker(line, next + 1)
+                if (close > next + 1) {
+                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                        append(line.substring(next + 1, close))
+                    }
+                    i = close + 1
+                } else {
+                    append(line.substring(next))
+                    return
                 }
             }
         }
     }
+}
+
+/** 找一个不与 ** 相邻的单个 *（用于斜体标记） */
+private fun indexOfItalicMarker(text: String, from: Int): Int {
+    var i = from
+    while (i < text.length) {
+        val pos = text.indexOf('*', i)
+        if (pos < 0) return -1
+        val prevStar = pos > 0 && text[pos - 1] == '*'
+        val nextStar = pos + 1 < text.length && text[pos + 1] == '*'
+        if (!prevStar && !nextStar) return pos
+        i = pos + 1
+    }
+    return -1
 }

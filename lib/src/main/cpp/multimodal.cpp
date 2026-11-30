@@ -76,9 +76,27 @@ static void mm_reset_conversation() {
     g_mm_n_past = 0;
     g_mm_cached_token_chars.clear();
     g_mm_assistant_ss.str("");
+    g_mm_assistant_ss.clear();
     if (g_mm_lctx) {
         llama_memory_clear(llama_get_memory(g_mm_lctx), true);
     }
+}
+
+/**
+ * 把本轮已生成（可能不完整）的 assistant 文本补进模板历史。
+ * 与文本引擎同理：只在 EOG 时写入会让“停止生成”后的下一轮模板结构错位。
+ */
+static void mm_finalize_assistant_message(bool include_empty = false) {
+    const std::string partial = g_mm_assistant_ss.str();
+    if (!g_mm_chat_history.empty() && g_mm_chat_history.back().role == "user") {
+        if (!partial.empty() || include_empty) {
+            g_mm_chat_history.push_back({"assistant", partial});
+            LOGi("[mtmd] finalized assistant message (%zu chars)", partial.size());
+        }
+    }
+    g_mm_assistant_ss.str("");
+    g_mm_assistant_ss.clear();
+    g_mm_cached_token_chars.clear();
 }
 
 static bool mm_is_valid_utf8(const char * str) {
@@ -333,10 +351,12 @@ Java_com_arm_aichat_multimodal_MultimodalEngineImpl_generateNextMultimodalToken(
     // Context overflow protection
     if (g_mm_n_past >= g_mm_config_context_size - 4) {
         LOGw("[mtmd] Context full");
+        mm_finalize_assistant_message();
         return nullptr;
     }
     if (g_mm_cancel) {
         LOGi("[mtmd] Generation cancelled");
+        mm_finalize_assistant_message();
         return nullptr;
     }
 
@@ -348,8 +368,7 @@ Java_com_arm_aichat_multimodal_MultimodalEngineImpl_generateNextMultimodalToken(
     if (llama_vocab_is_eog(g_mm_vocab, new_token_id)) {
         LOGd("[mtmd] EOG token: %d", new_token_id);
         // Save assistant message to chat history
-        g_mm_chat_history.push_back({"assistant", g_mm_assistant_ss.str()});
-        g_mm_assistant_ss.str("");
+        mm_finalize_assistant_message(/* include_empty = */ true);
         return nullptr;
     }
 
@@ -414,6 +433,15 @@ Java_com_arm_aichat_multimodal_MultimodalEngineImpl_resetMultimodalConversation(
 }
 
 // ──────────────────── JNI: cleanUpMultimodal ────────────────────
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_arm_aichat_multimodal_MultimodalEngineImpl_finalizeMultimodalGeneration(
+        JNIEnv * /*env*/, jobject /*unused*/
+) {
+    if (!g_mm_lctx) { return; }
+    mm_finalize_assistant_message();
+}
 
 extern "C"
 JNIEXPORT void JNICALL

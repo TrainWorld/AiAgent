@@ -64,6 +64,10 @@ internal class MultimodalEngineImpl private constructor(
     @FastNative
     private external fun resetMultimodalConversation()
 
+    /** 生成被中止时，把已产出的半截 assistant 内容补进 native 侧的模板历史 */
+    @FastNative
+    private external fun finalizeMultimodalGeneration()
+
     @FastNative
     private external fun setMultimodalParams(temperature: Float, contextSize: Int, nThreads: Int)
 
@@ -162,7 +166,8 @@ internal class MultimodalEngineImpl private constructor(
             }
 
             if (_cancelGeneration) {
-                Log.i(TAG, "Generation stopped by user")
+                Log.i(TAG, "Generation stopped by user, finalizing partial message")
+                finalizeMultimodalGeneration()
             } else {
                 Log.i(TAG, "Generation complete")
             }
@@ -170,6 +175,9 @@ internal class MultimodalEngineImpl private constructor(
 
         } catch (e: CancellationException) {
             Log.i(TAG, "Generation cancelled")
+            if (_state.value is State.Generating) {
+                finalizeMultimodalGeneration()
+            }
             _state.value = State.Ready
             throw e
         } catch (e: Exception) {
@@ -186,12 +194,11 @@ internal class MultimodalEngineImpl private constructor(
     }
 
     override fun resetConversation() {
+        // 不依赖当前状态：切会话时可能刚好处于 Generating，旧的错误做法会跳过重置，
+        // 导致上一会话的图文历史渗透到新会话。native 侧对空 context 是安全的。
         llamaScope.launch {
-            if (_state.value is State.Ready) {
-                Log.i(TAG, "Resetting multimodal conversation")
-                resetMultimodalConversation()
-                _state.value = State.Ready
-            }
+            Log.i(TAG, "Resetting multimodal conversation")
+            resetMultimodalConversation()
         }
     }
 

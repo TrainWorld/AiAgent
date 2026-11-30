@@ -56,11 +56,22 @@ class ModelManager(context: Context) {
     }
 
     /**
-     * 将外部 Uri 对应的文件复制到 models 目录，返回目标文件。
+     * 将外部 Uri 对应的文件复制到应用私有目录，返回目标文件。
      * 如果同名同大小文件已存在则跳过拷贝，直接返回现有文件。
+     *
+     * @param subDir 非空时写入 models/<subDir>/（用于 mmproj），否则写入 models/。
      */
-    fun importModel(context: Context, uri: android.net.Uri, displayName: String): File {
-        val target = File(modelsDir, "$displayName.gguf")
+    fun importModel(
+        context: Context,
+        uri: android.net.Uri,
+        displayName: String,
+        subDir: String? = null,
+    ): File {
+        val targetDir = when (subDir) {
+            null -> modelsDir
+            else -> File(modelsDir, subDir).also { it.mkdirs() }
+        }
+        val target = File(targetDir, "$displayName.gguf")
 
         // 检查源文件大小，避免重复拷贝大文件
         val sourceSize = context.contentResolver

@@ -28,6 +28,11 @@ class MultimodalStorage(context: Context) {
 
     private val appContext = context.applicationContext
     private val baseDir = File(appContext.filesDir, "multimodal").also { it.mkdirs() }
+
+    /** 消息图片的持久化目录：与消息生命周期一致，不参与过期清理 */
+    private val imagesDir = File(baseDir, "images").also { it.mkdirs() }
+
+    /** 临时缓存目录：旧版本把用户图片也存在这里，现在仅用于清理历史遗留文件 */
     private val cacheDir = File(baseDir, "cache").also { it.mkdirs() }
     private val mutex = Mutex()
 
@@ -83,21 +88,42 @@ class MultimodalStorage(context: Context) {
         }
 
     /**
-     * 删除消息的附件（含缓存文件）。
+     * 删除消息的附件（含图片文件）。
      */
     suspend fun deleteAttachments(messageId: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
             try {
                 val file = File(baseDir, "${messageId}_attachments.json")
-                if (file.exists()) file.delete()
+                if (file.exists()) {
+                    // 先按元数据删除引用的图片，再删元数据本身
+                    runCatching {
+                        JSONArray(file.readText()).let { array ->
+                            List(array.length()) { i -> array.getJSONObject(i) }
+                                .mapNotNull { it.optString(KEY_LOCAL_PATH).takeIf { p -> p.isNotEmpty() } }
+                                .forEach { path -> deleteLocalFile(path) }
+                        }
+                    }.onFailure { Log.w(TAG, "解析附件元数据失败: $messageId", it) }
+                    file.delete()
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "删除附件元数据失败: $messageId", e)
             }
         }
     }
 
+    /** 只删除应用自己目录下的文件，避免误删外部路径 */
+    private fun deleteLocalFile(path: String) {
+        val f = File(path)
+        if (f.exists() && f.absolutePath.startsWith(baseDir.absolutePath)) {
+            if (f.delete()) Log.d(TAG, "已删除附件文件: ${f.name}")
+        }
+    }
+
     /**
-     * 将 content:// URI 复制到本地缓存目录，返回缓存路径。
+     * 将 content:// URI 复制到本地持久目录，返回本地路径。
+     *
+     * 用户消息里的图片必须长期可用，因此写入 images/ 而不是 cache/；
+     * 过期清理只针对历史遗留的 cache/ 目录。
      *
      * @param uriString content:// URI
      * @return 本地缓存文件路径，失败返回 null
@@ -111,7 +137,7 @@ class MultimodalStorage(context: Context) {
                 uriString.endsWith(".gif", true)  -> ".gif"
                 else -> ".jpg"
             }
-            val cacheFile = File(cacheDir, "${System.nanoTime()}$ext")
+            val cacheFile = File(imagesDir, "${System.nanoTime()}$ext")
 
             val inputStream = appContext.contentResolver.openInputStream(uri)
             if (inputStream == null) {
@@ -138,8 +164,9 @@ class MultimodalStorage(context: Context) {
     }
 
     /**
-     * 清理过期缓存文件（超过 24 小时的缓存图片）。
-     * 在应用启动时调用，避免缓存无限增长。
+     * 清理旧版遗留的临时缓存（cache/ 目录中超过 24 小时的文件）。
+     * 注意：images/ 是消息图片的持久化目录，不参与清理，否则历史消息会变成空白。
+     * 在应用启动时调用，避免旧缓存无限增长。
      */
     suspend fun cleanExpiredCache(maxAgeMs: Long = 24 * 60 * 60 * 1000L) = withContext(Dispatchers.IO) {
         try {

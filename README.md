@@ -27,7 +27,7 @@ AIAgent 是一款完全运行在 Android 设备上的本地化 AI 聊天应用�
 - 🎛️ **推理参数可调** - 温度/上下文大小/线程数动态配置
 - 🎨 **Material 3 设计** - 现代化 UI，支持动态取色与暗色模式
 - 💾 **持久化存储** - 消息 ID 跨重启稳定，附件缓存自动清理
-- 🔄 **上下文隔离** - 切换会话时自动重建 native KV cache
+- 🔄 **上下文隔离** - 基于 llama.cpp seq_id 的多会话 KV Cache 隔离，切换无需重载模型
 - 📱 **响应式架构** - MVVM + StateFlow + Compose
 
 ---
@@ -43,11 +43,16 @@ AIAgent 是一款完全运行在 Android 设备上的本地化 AI 聊天应用�
 - Java 17
 - Android 设备 (API 33+, Android 13+)
 
+> **构建前置：llama.cpp 源码不随仓库提供。**
+> 请把 llama.cpp 检出到 `<仓库根>/../../../../llama/llama.cpp-master`，
+> 或在 `lib/build.gradle.kts` 的 `externalNativeBuild.cmake.arguments` 中追加
+> `-DLLAMA_DIR=<你的 llama.cpp 路径>`。路径缺失时 CMake 会给出明确报错。
+
 ### 1. 克隆项目
 
 ```bash
-git clone <repository-url>
-cd AIAgent
+git clone https://github.com/TrainWorld/AiAgent.git
+cd AiAgent
 ```
 
 ### 2. 打开项目
@@ -56,7 +61,7 @@ cd AIAgent
 
 ### 3. 同步 Gradle
 
-Android Studio 会自动下载依赖和配置 NDK。首次同步可能需要 10-20 分钟。
+Android Studio 会自动下载依赖和配置 NDK。首次同步耗时取决于网络与本机环境。
 
 ### 4. 准备模型文件
 
@@ -108,7 +113,7 @@ Android Studio 会自动下载依赖和配置 NDK。首次同步可能需要 10-
 | 13 | 附件缓存 | 本地缓存 content:// URI |
 | 14 | 附件持久化 | JSON 元数据 + 缓存文件 |
 | 15 | 缓存自动清理 | 24h 过期自动清理 |
-| 16 | 会话切换重置 | 多模态对话历史随会话切换清除 |
+| 16 | 会话切换重置 | 文本走 seq_id 切换 KV Cache 序列；多模态引擎调用 resetConversation() 清除历史 |
 
 ### 模型管理（8 项）
 
@@ -212,14 +217,14 @@ AIAgent/
 ├── app/                              # 主应用模块
 │   ├── src/main/
 │   │   ├── java/com/example/aiagent/
-│   │   │   ├── MainActivity.kt       # 入口 Activity (636 行)
-│   │   │   ├── ChatViewModel.kt      # 核心 ViewModel (683 行)
-│   │   │   ├── Session.kt            # 会话数据类 (30 行)
-│   │   │   ├── Message.kt            # 消息数据类 (14 行)
-│   │   │   ├── Attachment.kt         # 附件数据类 (17 行)
-│   │   │   ├── SessionManager.kt     # 会话存储 (226 行)
-│   │   │   ├── ModelManager.kt       # 模型管理 (96 行)
-│   │   │   ├── MultimodalStorage.kt  # 多模态附件存储 (172 行)
+│   │   │   ├── MainActivity.kt       # 入口 Activity
+│   │   │   ├── ChatViewModel.kt      # 核心 ViewModel（含 seq_id 会话隔离）
+│   │   │   ├── Session.kt            # 会话数据类
+│   │   │   ├── Message.kt            # 消息数据类
+│   │   │   ├── Attachment.kt         # 附件数据类
+│   │   │   ├── SessionManager.kt     # 会话存储
+│   │   │   ├── ModelManager.kt       # 模型管理
+│   │   │   ├── MultimodalStorage.kt  # 多模态附件存储
 │   │   │   └── ui/
 │   │   │       ├── components/       # 独立 UI 组件
 │   │   │       │   ├── StatusBanner.kt
@@ -248,11 +253,11 @@ AIAgent/
 │   │   │   ├── multimodal/
 │   │   │   │   ├── MultimodalEngine.kt
 │   │   │   │   └── MultimodalEngineImpl.kt
-│   │   │   ├── agent/               # Agent 能力
+│   │   │   ├── agent/               # Agent 引擎与工具（已实现，UI 层未接入）
 │   │   │   └── gguf/                # GGUF 解析
 │   │   └── cpp/                     # C++ 原生代码
-│   │       ├── ai_chat.cpp          # 文本引擎 JNI (600 行)
-│   │       └── multimodal.cpp       # 多模态引擎 JNI (428 行)
+│   │       ├── ai_chat.cpp          # 文本引擎 JNI
+│   │       └── multimodal.cpp       # 多模态引擎 JNI
 │   └── build.gradle.kts
 ├── build.gradle.kts                  # 根构建脚本
 ├── settings.gradle.kts               # 模块注册
@@ -269,20 +274,18 @@ AIAgent/
 | 技术 | 版本 | 用途 |
 |------|------|------|
 | **Kotlin** | 2.3.0 | 主要开发语言 |
-| **Jetpack Compose** | BOM 2024.06 | 现代 UI 工具包 |
-| **Material 3** | BOM | 设计系统 |
-| **Coroutines** | 1.x | 异步编程 |
-| **Flow** | 2.7.0 | 响应式数据流 |
+| **Jetpack Compose** | BOM 2024.06.00 | 现代 UI 工具包 |
+| **Material 3** | BOM 2024.06.00 | 设计系统 |
+| **Coroutines** | 随 lifecycle 2.7.0 传递引入 | 异步编程 |
 | **Coil** | 2.6.0 | 异步图片加载（多模态附件） |
 
 ### Android 架构组件
 
 | 组件 | 版本 | 用途 |
 |------|------|------|
-| **ViewModel** | 2.7.0 | 生命周期感知 |
-| **StateFlow** | 2.7.0 | 状态管理 |
-| **LiveData** | 2.7.0 | 数据观察 |
-| **Room** | - | 未使用（采用 JSON 文件） |
+| **ViewModel** | 2.7.0 | `lifecycle-viewmodel-compose`，生命周期感知 |
+| **StateFlow** | 随 Coroutines 引入 | 状态管理 |
+| **Room** | — | 未使用（采用 JSON 文件） |
 
 ### Native 层
 
@@ -308,21 +311,24 @@ AIAgent/
 ### 基础用法
 
 ```kotlin
-// 1. 获取推理引擎
+// 1. 获取推理引擎（loadModel 为 suspend 函数，需在协程中调用）
 val engine = AiChat.getInferenceEngine(context)
 
 // 2. 加载模型
 engine.loadModel("/path/to/model.gguf")
 
-// 3. 发送消息并接收流式响应
+// 3. 设置系统提示词（suspend 函数）
+engine.setSystemPrompt("请用中文简洁回答")
+
+// 4. 发送消息并接收流式响应
 engine.sendUserPrompt("你好").collect { token ->
     println(token)  // 处理每个生成的 token
 }
 
-// 4. 停止生成
+// 5. 停止生成
 engine.stopGeneration()
 
-// 5. 清理资源
+// 6. 清理资源
 engine.cleanUp()
 engine.destroy()
 ```
@@ -351,16 +357,16 @@ engine.state.collect { state ->
 ### 多会话管理
 
 ```kotlin
-// 创建会话
-val session = sessionManager.createSession("新对话")
+// 创建会话（标题可选，默认「新对话」，suspend 函数）
+val session = sessionManager.createSession()
 
-// 保存消息
+// 保存消息（suspend 函数）
 sessionManager.saveMessages(session.id, messages)
 
-// 加载消息
+// 加载消息（suspend 函数）
 val history = sessionManager.loadMessages(session.id)
 
-// 切换会话
+// 切换会话（在 ViewModel 中调用）
 viewModel.switchSession(session.id)
 ```
 
@@ -431,20 +437,22 @@ filesDir/
 
 | # | 优化项 | 效果 |
 |---|--------|------|
-| 1 | 流式状态分离 (P0) | 每 token 零拷贝消息列表，UI 流畅度大幅提升 |
-| 2 | 多模态对话历史重置 (P0) | 会话切换时清除多模态引擎上下文 |
-| 3 | 附件缓存自动清理 (P1) | 24h 过期清理，避免存储无限增长 |
-| 4 | 推理参数可配置 (P1) | 温度/上下文/线程数动态调节，C++ 层立即生效 |
-| 5 | SessionManager 内存缓存 (P2) | 避免每次操作读磁盘，写入同步更新 |
-| 6 | 模型文件导入去重 (P2) | 同名同大小跳过拷贝，节省 IO |
-| 7 | 消息 ID 持久化 | 跨重启 ID 稳定，删除操作可靠 |
-| 8 | 消息长按操作 | 复制 + 删除，交互体验完善 |
-| 9 | 会话重命名 | 支持自定义会话标题 |
-| 10 | AI 消息 Markdown 渲染 | 代码块/粗体/斜体/标题，可读性提升 |
-| 11 | 线程安全保护 | Mutex 保护并发访问 |
-| 12 | LazyColumn key | 列表重组性能优化 |
-| 13 | UI 组件拆分 | 模块化架构，可维护性提升 |
-| 14 | 自动滚动优化 | snapshotFlow 监听，长内容稳定跟随 |
+| 1 | 流式状态分离 (P0) | 每 token 更新独立 StateFlow，不拷贝消息列表 |
+| 2 | seq_id 会话隔离 (P0) | 多会话 KV Cache 按序列隔离，切换无需卸载/重载模型；超上限按 LRU 回收 |
+| 3 | 冷启动历史重放 | `replayHistory()` 把磁盘历史重放进 KV Cache，换模型/重启后仍保留上下文 |
+| 4 | 多模态对话历史重置 (P0) | 会话切换时清除多模态引擎上下文 |
+| 5 | 附件缓存自动清理 (P1) | 24h 过期清理，避免存储无限增长 |
+| 6 | 推理参数可配置 (P1) | 温度/上下文/线程数动态调节，C++ 层立即生效 |
+| 7 | SessionManager 内存缓存 (P2) | 避免每次操作读磁盘，写入同步更新 |
+| 8 | 模型文件导入去重 (P2) | 同名同大小跳过拷贝，节省 IO |
+| 9 | 消息 ID 持久化 | 跨重启 ID 稳定，删除操作可靠 |
+| 10 | 消息长按操作 | 复制 + 删除，交互体验完善 |
+| 11 | 会话重命名 | 支持自定义会话标题 |
+| 12 | AI 消息 Markdown 渲染 | 代码块/粗体/斜体/标题，可读性提升 |
+| 13 | 线程安全保护 | Mutex 保护并发访问 |
+| 14 | LazyColumn key | 列表重组性能优化 |
+| 15 | UI 组件拆分 | 模块化架构，可维护性提升 |
+| 16 | 自动滚动优化 | snapshotFlow 监听，长内容稳定跟随 |
 
 ### 架构改进
 
@@ -481,7 +489,7 @@ filesDir/
 
 ### 会话切换后 AI 没有上下文
 
-这是**正常行为**。切换会话时会清空 native KV cache，新消息不会包含旧会话的上下文。UI 上的历史消息仅用于查看。
+切换会话时会切换到该会话对应的 `seq_id`（KV Cache 序列），模型会继续使用该会话此前的上下文。如果切换到冷启动后尚未建立上下文的会话，首次发消息时会自动把磁盘历史重放进 KV Cache，无需手动重建。
 
 ### 多模态对话图片不显示
 
@@ -539,7 +547,7 @@ filesDir/
 ```
 MIT License
 
-Copyright (c) 2024 AIAgent
+Copyright (c) 2026 TrainWorld
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -560,6 +568,6 @@ in the Software without restriction...
 
 **如果这个项目对你有帮助，请给一个 ⭐️ Star 支持！**
 
-[问题反馈](https://github.com/yourusername/AIAgent/issues) · [功能建议](https://github.com/yourusername/AIAgent/discussions) · [开发计划](PROJECT.md)
+[问题反馈](https://github.com/TrainWorld/AiAgent/issues) · [功能建议](https://github.com/TrainWorld/AiAgent/discussions) · [开发计划](PROJECT.md)
 
 </div>
